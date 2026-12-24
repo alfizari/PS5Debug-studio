@@ -34,10 +34,10 @@ from typing import Callable, Optional
 
 # --- optional lock across processes (PS5DEBUG_LOCK) ----------------------------------------------
 # ps5debug-NG raises SceShellCore's authid (ucred+0x58) around each command and restores the value
-# it saved. Process reads/writes do that under a server mutex; remote calls and ptrace commands
-# (elev_save_and_set) do not. Two clients whose commands overlap (two tools, or the GUI and a script)
-# can each save the other's raised value, and ShellCore keeps a debug authid. The kernel log then
-# says "pid 59 is not SysCore process" and no game launches until the console is restarted.
+# it saved. Process reads/writes do that under one server mutex (g_proc_rw_mutex), remote calls,
+# allocs and frees under others, so one client's call can overlap another client's read. Either can
+# then save the other's raised value and "restore" it, and ShellCore keeps a debug authid. The kernel
+# log then says "pid 59 is not SysCore process" and no game launches until the console is restarted.
 #
 # Set PS5DEBUG_LOCK to make every command on this computer wait for the one before it, whichever
 # process sent it: PS5DEBUG_LOCK=1 uses ~/.ps5debug.lock, any other value is the lock file's path.

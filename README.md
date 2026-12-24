@@ -283,10 +283,10 @@ turbo scans instead.
 ### Running more than one tool at once
 
 ps5debug-NG raises SceShellCore's authid around each command and puts back the value it saved.
-Remote calls and debugger commands do this without the server's lock, so if two clients' commands
-overlap (two copies of the tool, or the tool and a script that imports `ps5debug_client.py`),
-ShellCore can be left with a debug authid. The kernel log then shows `pid 59 is not SysCore process`,
-and no game launches until the console is restarted.
+Memory reads and writes hold one server lock while they do this, and remote calls, allocs and frees
+hold different ones. So if two clients' commands overlap (two copies of the tool, or the tool and a
+script that imports `ps5debug_client.py`), ShellCore can be left with a debug authid. The kernel log
+then shows `pid 59 is not SysCore process`, and no game launches until the console is restarted.
 
 If you run scripts alongside the tool, set `PS5DEBUG_LOCK=1` for every one of them (and the tool).
 Each command then waits for the one before it, whichever program sent it. The lock file is
