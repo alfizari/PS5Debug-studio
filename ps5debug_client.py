@@ -24,12 +24,109 @@ that matter for stability:
 
 from __future__ import annotations
 
+import os
 import socket
 import struct
 import threading
 import time
 from dataclasses import dataclass
 from typing import Callable, Optional
+
+# --- optional lock across processes (PS5DEBUG_LOCK) ----------------------------------------------
+# ps5debug-NG raises SceShellCore's authid (ucred+0x58) around each command and restores the value
+# it saved. Process reads/writes do that under a server mutex; remote calls and ptrace commands
+# (elev_save_and_set) do not. Two clients whose commands overlap (two tools, or the GUI and a script)
+# can each save the other's raised value, and ShellCore keeps a debug authid. The kernel log then
+# says "pid 59 is not SysCore process" and no game launches until the console is restarted.
+#
+# Set PS5DEBUG_LOCK to make every command on this computer wait for the one before it, whichever
+# process sent it: PS5DEBUG_LOCK=1 uses ~/.ps5debug.lock, any other value is the lock file's path.
+# Unset (the default), nothing changes. PS5DEBUG_LOCK_WAIT is how long a command waits for the lock
+# (seconds, default 180) before giving up without sending anything.
+#
+# A long scan holds the lock until it finishes, so with the lock on, other commands wait for it.
+_XLOCK_SETTING = os.environ.get("PS5DEBUG_LOCK", "").strip()
+_XLOCK_PATH = (os.path.expanduser("~/.ps5debug.lock") if _XLOCK_SETTING in ("1", "")
+               else os.path.expanduser(_XLOCK_SETTING))
+_XLOCK_ON = _XLOCK_SETTING not in ("", "0")
+_XLOCK_WAIT = float(os.environ.get("PS5DEBUG_LOCK_WAIT") or 180)
+
+# PS5DEBUG_CALL_TIMEOUT (seconds): the least time a request that borrows a game thread (call, alloc,
+# hinted alloc, free) waits for its answer. A borrowed thread can sleep for minutes (a game at its
+# menu) and the console still runs the request later; a client that gave up has already released
+# the lock, so the next command could overlap it. Unset keeps each request's own timeout.
+_CALL_TIMEOUT = float(os.environ.get("PS5DEBUG_CALL_TIMEOUT") or 0)
+
+if os.name == "nt":
+    import msvcrt
+
+    def _flock_try(fd: int) -> bool:
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+
+    def _flock_release(fd: int) -> None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _flock_try(fd: int) -> bool:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+
+    def _flock_release(fd: int) -> None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+_xlock_mu = threading.RLock()       # threads of this process; the file lock is for other processes
+_xlock_depth = 0
+_xlock_fd: Optional[int] = None
+
+
+def _hijack_wait(timeout: float) -> float:
+    return max(timeout, _CALL_TIMEOUT)
+
+
+def _xlock_acquire() -> None:
+    global _xlock_depth, _xlock_fd
+    if not _XLOCK_ON:
+        return
+    if not _xlock_mu.acquire(timeout=_XLOCK_WAIT):
+        raise ProtocolError(f"another thread has held the debugger lock for {_XLOCK_WAIT:.0f}s; "
+                            "nothing was sent")
+    try:
+        if _xlock_depth == 0:
+            if _xlock_fd is None:
+                _xlock_fd = os.open(_XLOCK_PATH, os.O_RDWR | os.O_CREAT, 0o644)
+            end = time.monotonic() + _XLOCK_WAIT
+            while not _flock_try(_xlock_fd):
+                if time.monotonic() > end:
+                    raise ProtocolError(f"another program has held the debugger lock {_XLOCK_PATH} "
+                                        f"for {_XLOCK_WAIT:.0f}s; nothing was sent")
+                time.sleep(0.005)
+        _xlock_depth += 1
+    except BaseException:
+        _xlock_mu.release()
+        raise
+
+
+def _xlock_release() -> None:
+    global _xlock_depth
+    if not _XLOCK_ON:
+        return
+    try:
+        _xlock_depth -= 1
+        if _xlock_depth == 0 and _xlock_fd is not None:
+            _flock_release(_xlock_fd)
+    finally:
+        _xlock_mu.release()
+
 
 PACKET_MAGIC = 0xFFAABBCC
 SERVER_PORT = 744
@@ -398,6 +495,11 @@ class PS5DebugClient:
 
         def __enter__(self):
             self.cli._lock.acquire()
+            try:
+                _xlock_acquire()                    # no-op unless PS5DEBUG_LOCK is set
+            except BaseException:
+                self.cli._lock.release()
+                raise
             if self.timeout is not None and self.cli._sock is not None:
                 self.old = self.cli._sock.gettimeout()
                 # NO_TIMEOUT: long scans - block until the console answers (cancel / force-close ends it)
@@ -421,7 +523,10 @@ class PS5DebugClient:
                     raise self.cli._broken(f"{self.what}: console closed the connection") from None
                 return False
             finally:
-                self.cli._lock.release()
+                try:
+                    _xlock_release()
+                finally:
+                    self.cli._lock.release()
 
     def _txn(self, what: str, timeout: Optional[float] = None) -> "PS5DebugClient._Txn":
         return PS5DebugClient._Txn(self, what, timeout)
@@ -611,14 +716,14 @@ class PS5DebugClient:
         with self._lock:
             self._hijack_gate()
             try:
-                with self._txn("alloc", timeout):
+                with self._txn("alloc", _hijack_wait(timeout)):
                     self._send_packet(CMD_PROC_ALLOC, struct.pack("<II", pid, length))
                     self._expect_success("alloc")
                     return self._recv_u64()
             except ProtocolError as exc:
                 if "no answer" in str(exc):
                     raise ProtocolError(
-                        f"alloc: no answer from the console within {timeout:.0f}s, so the connection was closed. "
+                        f"alloc: no answer from the console within {_hijack_wait(timeout):.0f}s, so the connection was closed. "
                         "The game process is not responding to the allocation. Press Diagnose after "
                         "reconnecting; if ping and maps work but alloc does not, the game is stuck (a function "
                         "that never returned, or the debugger holding it stopped) - continue/detach the "
@@ -631,7 +736,7 @@ class PS5DebugClient:
         with self._lock:
             self._hijack_gate()
             try:
-                with self._txn("hinted alloc", 15.0):
+                with self._txn("hinted alloc", _hijack_wait(15.0)):
                     self._send_packet(CMD_PROC_ALLOC_HINTED, struct.pack("<IQI", pid, hint, length))
                     status = self._recv_status()
                     addr = self._recv_u64()
@@ -646,7 +751,7 @@ class PS5DebugClient:
         with self._lock:
             self._hijack_gate()
             try:
-                with self._txn("free", 15.0):
+                with self._txn("free", _hijack_wait(15.0)):
                     self._send_packet(CMD_PROC_FREE, struct.pack("<IQI", pid, address, length))
                     self._expect_success("free")
             finally:
@@ -716,7 +821,7 @@ class PS5DebugClient:
             body = struct.pack("<IQQQQQQQQ", pid, rpcstub, entry, rdi, rsi, rdx, rcx, r8, r9)
             self._hijack_gate()
             try:
-                with self._txn("call", timeout):
+                with self._txn("call", _hijack_wait(timeout)):
                     self._send_packet(CMD_PROC_CALL, body)
                     status = self._recv_status()
                     if status != STATUS_SUCCESS:

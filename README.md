@@ -280,6 +280,21 @@ The tool works with the stock ps5debug-NG payload. One extra command, **pointer-
 Until a payload has it, the tool detects that it is missing (CAPS bit `TSE_POINTER_SCAN`) and uses
 turbo scans instead.
 
+### Running more than one tool at once
+
+ps5debug-NG raises SceShellCore's authid around each command and puts back the value it saved.
+Remote calls and debugger commands do this without the server's lock, so if two clients' commands
+overlap (two copies of the tool, or the tool and a script that imports `ps5debug_client.py`),
+ShellCore can be left with a debug authid. The kernel log then shows `pid 59 is not SysCore process`,
+and no game launches until the console is restarted.
+
+If you run scripts alongside the tool, set `PS5DEBUG_LOCK=1` for every one of them (and the tool).
+Each command then waits for the one before it, whichever program sent it. The lock file is
+`~/.ps5debug.lock`, or the path you give instead of `1`. `PS5DEBUG_LOCK_WAIT` (seconds, default 180)
+is how long a command waits before giving up without sending anything, and `PS5DEBUG_CALL_TIMEOUT`
+raises the least time a call, alloc or free waits for its answer. With the lock on, a long scan makes
+other commands wait until it finishes.
+
 ## Credits
 
 - [ps5debug-NG](https://github.com/Pharaoh2k/ps5debug-NG) - the debug payload this tool talks to
